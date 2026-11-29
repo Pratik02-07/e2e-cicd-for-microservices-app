@@ -33,14 +33,14 @@ Developer push to GitHub
         |
    Jenkinsfile (declarative pipeline)
    ├─ Stage 1: Checkout
-   ├─ Stage 2: Build (unit tests)
+   ├─ Stage 2: Build + unit tests (pytest)
    ├─ Stage 3: SonarQube analysis  [GATE 1: quality gate must pass]
-   ├─ Stage 4: Trivy image scan    [GATE 2: no critical CVEs]
-   ├─ Stage 5: Docker build + tag (commit SHA)
-   ├─ Stage 6: Push to AWS ECR / Docker Hub
-   ├─ Stage 7: Deploy to Dev  (Ansible, auto)
+   ├─ Stage 4: Docker build + tag (commit SHA)
+   ├─ Stage 5: Trivy image scan    [GATE 2: no critical/high CVEs]
+   ├─ Stage 6: Push to Docker Hub  (SHA tag + latest)
+   ├─ Stage 7: Deploy to Dev  (Ansible, develop branch)
    ├─ input: Manual approval       [GATE 3: production]
-   └─ Stage 8: Deploy to Staging/Prod (Ansible)
+   └─ Stage 8: Deploy to Staging/Prod (Ansible, main branch)
         |
    Slack / Email notification (success or failure)
 ```
@@ -60,6 +60,9 @@ End-to-End CICD for Microservices App/
 ├── sonar-project.properties
 ├── docker-compose.yml
 ├── .gitignore
+├── setup.sh                    # builds the Jenkins image, starts Jenkins + SonarQube
+├── build.sh                    # local image build helper
+├── scan.sh                     # local Trivy scan helper
 ├── services/
 │   ├── frontend/
 │   │   ├── app.py
@@ -69,27 +72,47 @@ End-to-End CICD for Microservices App/
 │   │   ├── app.py
 │   │   ├── requirements.txt
 │   │   └── Dockerfile
-│   └── cart-service/
-│       ├── app.py
-│       │   └── Dockerfile
+│   ├── cart-service/
+│   │   ├── app.py
+│   │   ├── requirements.txt
+│   │   └── Dockerfile
+│   └── tests/
+│       └── test_health.py      # 6 pytest tests, run in stage 2
 ├── jenkins/
-│   └── Jenkinsfile
+│   ├── Jenkinsfile             # declarative pipeline (source of truth)
+│   └── Dockerfile              # agent image: python3, pip, ansible, docker CLI
+├── terraform/
+│   ├── main.tf                 # root module: vpc + security_groups + iam + ec2
+│   ├── variables.tf
+│   ├── versions.tf
+│   ├── outputs.tf
+│   ├── environments/           # one folder + one remote state key per environment
+│   │   ├── dev/     { main.tf, backend.tf, terraform.tfvars }
+│   │   ├── staging/ { main.tf, backend.tf, terraform.tfvars }
+│   │   └── prod/    { main.tf, backend.tf, terraform.tfvars }
+│   └── modules/
+│       ├── vpc/
+│       ├── security_groups/
+│       ├── iam/
+│       └── ec2/                 # Amazon Linux 2023 AMI + user-data (Docker bootstrap)
 ├── ansible/
 │   ├── ansible.cfg
 │   ├── site.yml
-│   ├── vault.yml
-│   ├── vault_password.txt
+│   ├── vault.yml               # committed — AES256 encrypted
+│   ├── vault_password.txt      # gitignored — NEVER commit
 │   ├── inventory/
 │   │   ├── dev/hosts.yml
 │   │   ├── staging/hosts.yml
-│   │   └── prod/hosts.yml
+│   │   ├── prod/hosts.yml
+│   │   └── aws_ec2.yml         # dynamic inventory plugin
 │   ├── group_vars/
 │   │   ├── dev.yml
 │   │   ├── staging.yml
 │   │   └── prod.yml
 │   └── roles/
 │       ├── docker/
-│       │   └── tasks/main.yml
+│       │   ├── tasks/main.yml
+│       │   └── defaults/main.yml
 │       └── deploy_app/
 │           ├── tasks/main.yml
 │           ├── templates/docker-compose.j2
@@ -143,17 +166,26 @@ git checkout -b feature/cicd-pipeline
 
 ### 3. Jenkins credentials (Manage Jenkins → Credentials)
 
-| Credential ID           | Type        | Value                               |
-| ----------------------- | ----------- | ----------------------------------- |
-| `dockerhub-creds`       | Secret text | Docker Hub password / AWS ECR token |
-| `aws-access-key-id`     | Secret text | AWS access key                      |
-| `aws-secret-access-key` | Secret text | AWS secret key                      |
-| `slack-webhook`         | Secret text | Slack incoming webhook URL          |
-| `ansible-vault`         | Secret text | Ansible Vault password              |
+| Credential ID     | Type                     | Value                                                                                          |
+| ----------------- | ------------------------ | ---------------------------------------------------------------------------------------------- |
+| `sonar-token`     | Secret text              | SonarQube token — SonarQube → My Account → Security → Generate token                            |
+| `dockerhub-creds` | **Username & password**  | Docker Hub username + password/token. `docker.withRegistry()` **requires this type**           |
+| `ansible-vault`   | Secret text              | Vault password used to encrypt `ansible/vault.yml` (they must match or the deploy fails)       |
+| `slack-webhook`   | Secret text              | Optional — only needed once the Slack plugin + workspace webhook are configured                |
 
-### 4. SonarQube token
+### 4. SonarQube server + webhook (required for Gate 1)
 
-- Log into SonarQube → My Account → Security → Generate token → add as Jenkins secret text `sonar-token`
+`waitForQualityGate` only resolves if SonarQube can call Jenkins back:
+
+1. **Manage Jenkins → System → SonarQube servers → New:**
+   - Name: `SonarQube` (must match `withSonarQubeEnv('SonarQube')`)
+   - Server URL: `http://<EC2-1-PUBLIC-IP>:9000` — **not `localhost`**: the scanner runs in a
+     container on another machine, so `localhost` would resolve to itself
+   - Server authentication token: `sonar-token`
+2. **SonarQube → Administration → Webhooks → Create:**
+   - URL: `http://<EC2-1-PUBLIC-IP>:8080/sonarqube-webhook/`
+
+Without step 2 the pipeline blocks in `waitForQualityGate` for 5 minutes and then fails.
 
 ---
 
@@ -169,161 +201,50 @@ The pipeline is declarative. Stages run in order; a failed gate aborts the build
 2. **Trivy scan** — must find zero `CRITICAL` or `HIGH` vulnerabilities
 3. **Manual approval** — required before deploying to Production
 
+**Stages** — source of truth is [`jenkins/Jenkinsfile`](jenkins/Jenkinsfile):
+
+| #  | Stage                        | Notes                                                                                     |
+| -- | ---------------------------- | ----------------------------------------------------------------------------------------- |
+| 1  | Checkout                     | `IMAGE_TAG` = short commit SHA (images are never tagged `latest` alone)                     |
+| 2  | Build & Unit Tests           | `python3 -m pip` + `pytest` → 6 tests; zero collected tests = exit code 5 = build failure  |
+| 3  | SonarQube Analysis            | scanner runs in a container (`sonarsource/sonar-scanner-cli`) → **GATE 1** `waitForQualityGate` |
+| 4  | Docker Build                  | 3 images from `./services/<svc>` (per-service context), tagged `<sha>` + `latest`          |
+| 5  | Trivy Vulnerability Scan     | containerised Trivy → **GATE 2** fails on CRITICAL/HIGH, unfixed CVEs ignored             |
+| 6  | Push Images to Registry       | 6 pushes via `docker.withRegistry('https://index.docker.io/v1/', 'dockerhub-creds')`      |
+| 7  | Deploy to Dev                 | runs when the branch is `develop` → `ansible-playbook -i inventory/dev/hosts.yml site.yml` |
+| 8  | Manual Approval — Production   | **GATE 3** Jenkins `input` step, runs when the branch is `main`                            |
+| 9  | Deploy to Staging & Production| runs on `main`, two Ansible runs (staging, then prod) with the vault password credential   |
+
+Environment block actually used:
+
 ```groovy
-pipeline {
-    agent any
-
-    environment {
-        REGISTRY       = 'pratik0207'          // your Docker Hub / ECR repo name
-        APP_NAME       = 'microservices-app'
-        SONAR_URL      = 'http://localhost:9000'
-        SONAR_TOKEN    = credentials('sonar-token')
-        DOCKER_CREDS   = credentials('dockerhub-creds')
-        ANSIBLE_VAULT  = credentials('ansible-vault')
-        SLACK_WEBHOOK  = credentials('slack-webhook')
-    }
-
-    stages {
-        stage('Checkout') {
-            steps {
-                checkout scm
-                script {
-                    env.IMAGE_TAG = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
-                }
-                echo "Building image tag: ${env.IMAGE_TAG}"
-            }
-        }
-
-        stage('Build & Unit Tests') {
-            steps {
-                sh 'pip install -r services/product-service/requirements.txt'
-                sh 'pip install -r services/cart-service/requirements.txt'
-                sh 'pip install pytest'
-                sh 'pytest services/ --tb=short -q'
-            }
-        }
-
-        stage('SonarQube Analysis') {
-            steps {
-                withSonarQubeEnv('SonarQube') {
-                    sh '''
-                        sonar-scanner \
-                          -Dsonar.projectKey=microservices-app \
-                          -Dsonar.sources=services \
-                          -Dsonar.host.url=${SONAR_URL} \
-                          -Dsonar.login=${SONAR_TOKEN}
-                    '''
-                }
-                // Gate 1: wait for quality gate
-                timeout(time: 5, unit: 'MINUTES') {
-                    waitForQualityGate abortPipeline: true
-                }
-            }
-        }
-
-        stage('Docker Build') {
-            steps {
-                script {
-                    docker.withRegistry('https://index.docker.io/v1/', 'dockerhub-creds') {
-                        def frontendImg = docker.build("${REGISTRY}/frontend:${env.IMAGE_TAG}")
-                        def productImg  = docker.build("${REGISTRY}/product-service:${env.IMAGE_TAG}")
-                        def cartImg     = docker.build("${REGISTRY}/cart-service:${env.IMAGE_TAG}")
-
-                        // Tag as latest too
-                        frontendImg.tag("${REGISTRY}/frontend:latest")
-                        productImg.tag("${REGISTRY}/product-service:latest")
-                        cartImg.tag("${REGISTRY}/cart-service:latest")
-
-                        echo "Images built and tagged: ${env.IMAGE_TAG}"
-                    }
-                }
-            }
-        }
-
-        stage('Trivy Vulnerability Scan') {
-            steps {
-                sh '''
-                    trivy image --exit-code 1 --severity CRITICAL,HIGH \
-                      ${REGISTRY}/product-service:${env.IMAGE_TAG}
-                    trivy image --exit-code 1 --severity CRITICAL,HIGH \
-                      ${REGISTRY}/cart-service:${env.IMAGE_TAG}
-                    trivy image --exit-code 1 --severity CRITICAL,HIGH \
-                      ${REGISTRY}/frontend:${env.IMAGE_TAG}
-                '''
-            }
-        }
-
-        stage('Push Images to Registry') {
-            steps {
-                script {
-                    docker.withRegistry('https://index.docker.io/v1/', 'dockerhub-creds') {
-                        docker.image("${REGISTRY}/frontend:${env.IMAGE_TAG}").push()
-                        docker.image("${REGISTRY}/frontend:latest").push()
-                        docker.image("${REGISTRY}/product-service:${env.IMAGE_TAG}").push()
-                        docker.image("${REGISTRY}/product-service:latest").push()
-                        docker.image("${REGISTRY}/cart-service:${env.IMAGE_TAG}").push()
-                        docker.image("${REGISTRY}/cart-service:latest").push()
-                    }
-                }
-            }
-        }
-
-        stage('Deploy to Dev') {
-            when { branch 'develop' }
-            steps {
-                ansiblePlaybook(
-                    playbook: 'ansible/site.yml',
-                    inventory: 'ansible/inventory/dev/hosts.yml',
-                    credentialsId: 'ansible-vault',
-                    extraVars: "[env=dev, image_tag=${env.IMAGE_TAG}]"
-                )
-            }
-        }
-
-        stage('Manual Approval — Production') {
-            when { branch 'main' }
-            input message: 'Approve production deployment?', ok: 'Deploy to Production'
-        }
-
-        stage('Deploy to Staging & Production') {
-            when { branch 'main' }
-            steps {
-                ansiblePlaybook(
-                    playbook: 'ansible/site.yml',
-                    inventory: 'ansible/inventory/staging/hosts.yml',
-                    credentialsId: 'ansible-vault',
-                    extraVars: "[env=staging, image_tag=${env.IMAGE_TAG}]"
-                )
-                ansiblePlaybook(
-                    playbook: 'ansible/site.yml',
-                    inventory: 'ansible/inventory/prod/hosts.yml',
-                    credentialsId: 'ansible-vault',
-                    extraVars: "[env=prod, image_tag=${env.IMAGE_TAG}]"
-                )
-            }
-            post {
-                success {
-                    slackSend color: 'good', message: "*SUCCESS* Microservices app deployed to Staging & Prod (tag: ${env.IMAGE_TAG})"
-                }
-                failure {
-                    slackSend color: 'danger', message: "*FAILURE* Pipeline failed at tag ${env.IMAGE_TAG}"
-                }
-            }
-        }
-    }
-
-    post {
-        always {
-            cleanWs()
-        }
-        failure {
-            slackSend color: 'danger', message: "*PIPELINE FAILED* ${env.JOB_NAME} #${env.BUILD_NUMBER} — ${env.BUILD_URL}"
-        }
-    }
+environment {
+    REGISTRY       = 'pratik0207'                // Docker Hub account / ECR repo
+    APP_NAME       = 'microservices-app'
+    ANSIBLE_VAULT  = credentials('ansible-vault')
+    PIP_BREAK_SYSTEM_PACKAGES = '1'              // Debian 12 blocks system pip (PEP 668)
 }
 ```
 
-> If you don't have the Ansible plugin, replace `ansiblePlaybook` steps with `sh 'ansible-playbook -i ... ansible/site.yml --extra-vars ...'`.
+Design decisions worth knowing:
+
+- **No SonarQube URL or token in the Jenkinsfile.** `withSonarQubeEnv('SonarQube')` injects
+  `SONAR_HOST_URL` and `SONAR_AUTH_TOKEN` from the server config in *Manage Jenkins → System*,
+  so nothing has to change when the IP changes.
+- **Branch conditions are written as**
+  `when { expression { (env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').contains('develop') } }`
+  because `when { branch 'develop' }` silently never matches in a plain (non-multibranch)
+  Pipeline job — the stage would be skipped without failing.
+- **Ansible always runs after `cd ansible`** so that `ansible/ansible.cfg` is loaded. Run the
+  playbook from the repo root instead and `host_key_checking`, the key file and the remote user
+  are all silently ignored.
+- **Sonar scanner and Trivy run as containers**, so the agent only needs `python3`, `pip`,
+  `ansible`, the `docker` CLI and `openssh-client` — see `jenkins/Dockerfile`.
+- **`slackSend` / `cleanWs` are wrapped in `try/catch`**, so a missing plugin prints a log line
+  instead of failing the build (`NoSuchMethodError` is an `Error`, not an `Exception`).
+
+> The three service images expose **port 8080**, not 80: the containers run as the non-root
+> `appuser`, which cannot bind ports below 1024. The host mapping is still `"80:8080"`.
 
 ---
 
@@ -337,18 +258,23 @@ Separate inventory + variables per environment. `ansible-vault` encrypts secrets
 dev_servers:
   hosts:
     dev-ec2:
-      ansible_host: 3.210.x.x # replace with your EC2 public IP
+      ansible_host: 65.2.175.17 # from terraform output
       ansible_user: ec2-user
-      ansible_ssh_private_key_file: ~/.ssh/id_rsa
+      ansible_ssh_private_key_file: ~/.ssh/CloudOps.pem
   vars:
     ansible_python_interpreter: /usr/bin/python3
 ```
+
+> The key file lives in the Jenkins container at `/var/jenkins_home/.ssh/CloudOps.pem`
+> (copied there by `setup.sh`), and `~` resolves to `/var/jenkins_home` for the `jenkins` user.
 
 ### Group vars (`ansible/group_vars/dev.yml`)
 
 ```yaml
 env: dev
 image_tag: latest
+registry: pratik0207
+app_name: microservices-app
 compose_file: docker-compose.yml
 services:
   - frontend
@@ -361,6 +287,11 @@ cart_port: 5002
 
 ### Vault (`ansible/vault.yml`)
 
+The file is committed to Git **in encrypted form** (`$ANSIBLE_VAULT;1.1;AES256`) — Ansible
+Vault files are safe to share; only the password (`ansible/vault_password.txt`) is gitignored.
+Jenkins reads that password from the `ansible-vault` credential and passes it with
+`--vault-password-file /tmp/vault_pass.txt`.
+
 ```yaml
 db_password: "change_me_in_prod"
 api_secret: "super-secret-key"
@@ -370,33 +301,29 @@ Encrypt: `ansible-vault encrypt ansible/vault.yml --vault-password-file ansible/
 
 ### Role: docker (`ansible/roles/docker/tasks/main.yml`)
 
+The targets run **Amazon Linux 2023** (AMI from the Terraform `ec2` module), so the role uses
+`dnf`, not `apt`. It also ships the Docker Compose v2 CLI plugin yourself, because Amazon Linux
+does not ship one:
+
 ```yaml
-- name: Install required system packages
-  apt:
-    name: [apt-transport-https, ca-certificates, curl, gnupg, lsb-release]
-    state: present
-    update_cache: yes
-
-- name: Add Docker GPG key
-  apt_key:
-    url: https://download.docker.com/linux/ubuntu/gpg
+- name: Install Docker from the Amazon Linux repositories
+  dnf:
+    name: docker
     state: present
 
-- name: Add Docker repository
-  apt_repository:
-    repo: "deb https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
-    state: present
-
-- name: Install Docker Engine
-  apt:
-    name: [docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin]
-    state: present
-
-- name: Start and enable Docker
+- name: Ensure Docker service is started and enabled
   service:
     name: docker
     state: started
     enabled: yes
+
+# Only install if `docker compose version` failed - pinned version in roles/docker/defaults
+- name: Install the Docker Compose v2 plugin
+  get_url:
+    url: "https://github.com/docker/compose/releases/download/{{ docker_compose_version }}/docker-compose-linux-{{ docker_compose_arch }}"
+    dest: "{{ docker_cli_plugins_dir }}/docker-compose"
+    mode: '0755'
+  when: docker_compose_check.rc != 0
 
 - name: Add deploy user to docker group
   user:
@@ -405,31 +332,40 @@ Encrypt: `ansible-vault encrypt ansible/vault.yml --vault-password-file ansible/
     append: yes
 ```
 
+The role also contains an rpm repair step: an earlier run had damaged `python3-urllib3` /
+`python3-cffi` / `python3-requests` with `pip install --user`, which broke Ansible's own module
+execution on the target. It now runs `rpm -V` and `dnf reinstall` only when verification fails.
+
 ### Role: deploy_app (`ansible/roles/deploy_app/tasks/main.yml`)
 
 ```yaml
-- name: Create app directory
+- name: Create application directory
   file:
-    path: /opt/{{ app_name }}
+    path: "/opt/{{ app_name }}"
     state: directory
-    mode: "0755"
+    mode: '0755'
 
-- name: Copy docker-compose template
+- name: Render docker-compose from template
   template:
     src: docker-compose.j2
-    dest: /opt/{{ app_name }}/docker-compose.yml
-    mode: "0644"
+    dest: "/opt/{{ app_name }}/docker-compose.yml"
+    mode: '0644'
 
-- name: Pull and start containers
-  community.docker.docker_compose_v2:
-    project_src: /opt/{{ app_name }}
-    build: no
-  register: compose_result
+- name: Pull application images
+  command: docker compose pull
+  args:
+    chdir: "/opt/{{ app_name }}"
 
-- name: Verify service health
+- name: Start application containers
+  command: docker compose up -d --remove-orphans
+  args:
+    chdir: "/opt/{{ app_name }}"
+
+# Deploy is only "successful" once the app actually answers over HTTP
+- name: Wait for the frontend health endpoint
   uri:
-    url: "http://{{ inventory_hostname }}:{{ frontend_port }}/health"
-    return_content: yes
+    url: "http://127.0.0.1:{{ frontend_port }}/health"
+    status_code: 200
   register: health_check
   until: health_check.status == 200
   retries: 30
@@ -439,23 +375,26 @@ Encrypt: `ansible-vault encrypt ansible/vault.yml --vault-password-file ansible/
 ### Template (`ansible/roles/deploy_app/templates/docker-compose.j2`)
 
 ```jinja2
-version: '3.8'
 services:
   frontend:
     image: {{ registry }}/frontend:{{ image_tag }}
+    restart: unless-stopped
     ports:
-      - "{{ frontend_port }}:80"
+      - "{{ frontend_port }}:8080"   # 8080: non-root appuser cannot bind <1024
     environment:
       - PRODUCT_URL=http://product-service:5001
       - CART_URL=http://cart-service:5002
     depends_on:
-      - product-service
-      - cart-service
+      product-service:
+        condition: service_healthy
+      cart-service:
+        condition: service_healthy
     networks:
       - app-net
 
   product-service:
     image: {{ registry }}/product-service:{{ image_tag }}
+    restart: unless-stopped
     ports:
       - "{{ product_port }}:5001"
     networks:
@@ -463,6 +402,7 @@ services:
 
   cart-service:
     image: {{ registry }}/cart-service:{{ image_tag }}
+    restart: unless-stopped
     ports:
       - "{{ cart_port }}:5002"
     networks:
@@ -473,6 +413,9 @@ networks:
     driver: bridge
 ```
 
+`condition: service_healthy` resolves against the `HEALTHCHECK` declared in each Dockerfile, so
+the frontend is not started until both backend services answer `/health`.
+
 ### Master playbook (`ansible/site.yml`)
 
 ```yaml
@@ -480,19 +423,22 @@ networks:
   hosts: all
   become: yes
   vars_files:
-    - ../group_vars/{{ env }}.yml
-    - ../vault.yml
+    - group_vars/{{ env }}.yml
+    - vault.yml
   roles:
     - docker
     - deploy_app
 ```
 
-Run manually for testing:
+Run manually for testing — **always from `ansible/`**, otherwise `ansible.cfg`
+(host key checking off, private key, remote user) is silently not loaded:
 
 ```bash
-ansible-playbook -i ansible/inventory/dev/hosts.yml ansible/site.yml \
+cd ansible
+
+ansible-playbook -i inventory/dev/hosts.yml site.yml \
   --extra-vars "env=dev image_tag=abc1234 registry=pratik0207" \
-  --vault-password-file ansible/vault_password.txt
+  --vault-password-file vault_password.txt
 ```
 
 ---
@@ -503,22 +449,23 @@ File: `scripts/rollback.sh`
 
 ```bash
 #!/bin/bash
+set -euo pipefail
 # Usage: ./rollback.sh <environment> <previous_image_tag>
 # Example: ./rollback.sh prod abc1234
 
-ENV=$1
-PREV_TAG=$2
-
-if [[ -z "$ENV" || -z "$PREV_TAG" ]]; then
-  echo "Usage: $0 <dev|staging|prod> <previous_image_tag>"
-  exit 1
-fi
+ENV="${1:?Usage: $0 <dev|staging|prod> <previous_image_tag>}"
+PREV_TAG="${2:?Usage: $0 <dev|staging|prod> <previous_image_tag>}"
+REGISTRY="${REGISTRY:-pratik0207}"
 
 echo "Rolling back $ENV to image tag $PREV_TAG..."
 
-ansible-playbook -i ansible/inventory/$ENV/hosts.yml ansible/site.yml \
-  --extra-vars "env=$ENV image_tag=$PREV_TAG registry=pratik0207" \
-  --vault-password-file ansible/vault_password.txt
+# Run from ansible/ so ansible.cfg (host_key_checking, private_key_file) is loaded.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR/../ansible"
+
+ansible-playbook -i "inventory/$ENV/hosts.yml" site.yml \
+  --extra-vars "env=$ENV image_tag=$PREV_TAG registry=$REGISTRY" \
+  --vault-password-file vault_password.txt
 
 echo "Rollback complete. Verify: curl http://<server>:80/health"
 ```
@@ -644,26 +591,32 @@ inventory = ./inventory/aws_ec2.yml
 host_key_checking = False
 retry_files_enabled = False
 stdout_callback = yaml
-private_key_file = ~/.ssh/id_rsa
+private_key_file = ~/.ssh/CloudOps.pem
 remote_user = ec2-user
 
 [privilege_escalation]
 become = yes
+vault_password_file = vault_password.txt
 ```
+
+> Paths in `ansible.cfg` are relative to the directory you run Ansible from, so run every
+> Ansible command from inside `ansible/`.
 
 ### 5. Test and run
 
 ```bash
+cd ansible
+
 # See what Ansible discovers
-ansible-inventory -i ansible/inventory/aws_ec2.yml --graph
+ansible-inventory -i inventory/aws_ec2.yml --graph
 
 # Ping all discovered EC2 instances
-ansible all -i ansible/inventory/aws_ec2.yml -m ping
+ansible all -i inventory/aws_ec2.yml -m ping
 
 # Run playbook against dev environment
-ansible-playbook -i ansible/inventory/aws_ec2.yml ansible/site.yml \
+ansible-playbook -i inventory/aws_ec2.yml site.yml \
   --extra-vars "env=dev image_tag=abc1234 registry=pratik0207" \
-  --vault-password-file ansible/vault_password.txt
+  --vault-password-file vault_password.txt
 ```
 
 ### Why dynamic inventory over static IPs
@@ -738,25 +691,42 @@ terraform output ec2_public_ip   # Copy this IP → ansible/inventory/prod/hosts
 
 ### Jenkins & SonarQube Setup (on EC2-1)
 
-SSH into EC2-1 (Jenkins server), then:
+SSH into EC2-1 (Jenkins server), clone the repo, then:
 
 ```bash
-# Run setup.sh to start Jenkins + SonarQube + pull Trivy
+# setup.sh builds jenkins/Dockerfile, starts Jenkins + SonarQube, installs plugins
+# and copies /home/ec2-user/CloudOps.pem into the container if it is present.
 ./setup.sh
 
 # Jenkins URL: http://<EC2-1-PUBLIC-IP>:8080
 # SonarQube URL: http://<EC2-1-PUBLIC-IP>:9000
 ```
 
+The custom image matters: stock `jenkins/jenkins:lts` has no `python3`, `pip`, `ansible`,
+`openssh-client` or `docker` CLI, and every stage after Checkout would fail with
+`command not found` (exit 127). Verify:
+
+```bash
+docker exec jenkins python3 --version
+docker exec jenkins ansible --version | head -1
+docker exec jenkins docker ps     # must NOT print "permission denied" on /var/run/docker.sock
+docker exec jenkins ssh -V
+```
+
 Then in Jenkins UI:
-1. **Manage Jenkins → Credentials → Add:**
-   - `sonar-token` → Secret Text (from SonarQube → My Account → Security)
-   - `dockerhub-creds` → Secret Text (your Docker Hub password)
-   - `ansible-vault` → Secret Text (your vault password)
-   - `slack-webhook` → Secret Text (Slack webhook URL)
-2. **Manage Jenkins → Plugins → Install:** SonarQube Scanner, Docker Pipeline, Ansible, Slack Notification
-3. **New Item → Pipeline → `microservices-cicd`** → Pipeline script from SCM → point to your GitHub repo → Script Path: `jenkins/Jenkinsfile`
-4. **GitHub Webhook:** Settings → Webhooks → Add webhook → `http://<EC2-1-PUBLIC-IP>:8080/github-webhook/`
+
+1. **Manage Jenkins → Credentials → Add** (types matter — see §3 above):
+   `sonar-token` (Secret text), `dockerhub-creds` (**Username & password**), `ansible-vault` (Secret text).
+2. **Manage Jenkins → Plugins** (installed by `setup.sh`): SonarQube, Docker Pipeline, Ansible,
+   Slack Notification, Workspace Cleanup.
+3. **Manage Jenkins → System → SonarQube servers:** name `SonarQube` (must match
+   `withSonarQubeEnv('SonarQube')`), URL `http://<EC2-1-PUBLIC-IP>:9000`, token `sonar-token` —
+   plus a SonarQube webhook `http://<EC2-1-PUBLIC-IP>:8080/sonarqube-webhook/` (see §4 above).
+   Use the **public IP, not `localhost`**: the scanner and SonarQube run in different containers.
+4. **New Item → Pipeline → `microservices-cicd`** → Pipeline script from SCM → your GitHub repo
+   → Branch Specifier `*/develop` (runs Build → Tests → Sonar → Docker → Trivy → Push → Deploy to Dev)
+   → Script Path `jenkins/Jenkinsfile`. Switch to `*/main` to demo the approval + staging/prod flow.
+5. **GitHub Webhook:** Settings → Webhooks → `http://<EC2-1-PUBLIC-IP>:8080/github-webhook/`.
 
 ### Ansible Vault Encryption
 
@@ -781,12 +751,12 @@ After Terraform outputs the public IPs, replace the placeholders:
 
 | File | Replace |
 |------|---------|
-| `ansible/inventory/dev/hosts.yml` | `13.126.90.45` → dev EC2 public IP |
-| `ansible/inventory/staging/hosts.yml` | `127.0.0.1` → staging EC2 public IP |
-| `ansible/inventory/prod/hosts.yml` | `127.0.0.1` → prod EC2 public IP |
+| `ansible/inventory/dev/hosts.yml` | `ansible_host:` → `terraform output -raw ec2_public_ip` (from `terraform/environments/dev`) |
+| `ansible/inventory/staging/hosts.yml` | `ansible_host:` → staging EC2 public IP |
+| `ansible/inventory/prod/hosts.yml` | `ansible_host:` → prod EC2 public IP |
 
-Also update `jenkins/Jenkinsfile`:
-- `SONAR_URL` → `http://<EC2-1-PUBLIC-IP>:9000`
+The SonarQube URL is **not** in the Jenkinsfile any more — set it once in
+*Manage Jenkins → System → SonarQube servers* (see §4 above).
 
 ### Pre-Flight Checklist Before Pushing to GitHub
 
@@ -794,11 +764,53 @@ Also update `jenkins/Jenkinsfile`:
 - [ ] `*.pem` added to `.gitignore`
 - [ ] `ansible/vault.yml` is encrypted (run `ansible-vault view` to confirm)
 - [ ] `ansible/vault_password.txt` is gitignored and NOT committed
-- [ ] All `127.0.0.1` placeholders replaced with real EC2 IPs
-- [ ] `SONAR_URL` points to your Jenkins/SonarQube EC2 IP (not `localhost`)
+- [ ] All `13.126.90.45` / placeholder IPs replaced with real EC2 IPs from `terraform output`
+- [ ] SonarQube server + webhook configured in Jenkins (§4) — not `localhost`
+- [ ] `dockerhub-creds` created as **Username & password**, not Secret text
+- [ ] Jenkins container has `python3`, `ansible`, `docker` CLI (`jenkins/Dockerfile`)
+- [ ] `CloudOps.pem` present at `/var/jenkins_home/.ssh/` inside the Jenkins container
 - [ ] Terraform staging/prod files filled (not empty)
 - [ ] AWS S3 bucket + DynamoDB table created for remote state
 - [ ] Docker Hub account created and `REGISTRY` set in Jenkinsfile
+
+---
+
+## Teardown (stop all costs)
+
+Everything this project creates is removable. Run in this order — the backend bucket and lock
+table are what hold the remote state, so they must be destroyed **last**.
+
+```bash
+# 1. Destroy the three environments (from the repo root)
+for env in dev staging prod; do
+  terraform -chdir="terraform/environments/$env" init -input=false
+  terraform -chdir="terraform/environments/$env" destroy \
+    -var-file=terraform.tfvars -auto-approve
+done
+
+# 2. Empty + delete the remote-state bucket (state files live in dev/ staging/ prod/)
+aws s3 rb s3://pratik-terraform-state --force --region ap-south-1
+
+# 3. Delete the state-lock table
+aws dynamodb delete-table \
+  --table-name pratik-terraform-lock --region ap-south-1
+
+# 4. Delete local state leftovers so a re-run starts clean
+rm -rf terraform/environments/*/.terraform terraform/environments/*/terraform.tfstate*
+
+# 5. Terminate the Jenkins/SonarQube server (EC2-1) and any volumes it left behind
+aws ec2 terminate-instances --instance-ids <EC2-1-INSTANCE-ID> --region ap-south-1
+```
+
+Verify nothing is left running:
+
+```bash
+aws ec2 describe-instances --region ap-south-1 \
+  --filters "Name=instance-state-name,Values=running" \
+  --query "Reservations[].Instances[].[InstanceId,Tags[?Key=='Name'].Value|[0]]" --output table
+aws s3 ls
+aws dynamodb list-tables --region ap-south-1
+```
 
 ---
 

@@ -4,8 +4,6 @@ pipeline {
     environment {
         REGISTRY       = 'pratik0207'                  // Docker Hub account / ECR repo
         APP_NAME       = 'microservices-app'
-        SONAR_URL      = 'http://13.206.69.137:9000'  // SonarQube EC2 public IP
-        SONAR_TOKEN    = credentials('sonar-token')
         ANSIBLE_VAULT  = credentials('ansible-vault')
         PIP_BREAK_SYSTEM_PACKAGES = '1'                // allow pip on Debian 12 (PEP 668)
     }
@@ -33,13 +31,21 @@ pipeline {
 
         stage('SonarQube Analysis') {
             steps {
+                // The scanner runs in an ephemeral container, so the Jenkins agent
+                // does not need Java or sonar-scanner installed.
+                // SONAR_HOST_URL / SONAR_AUTH_TOKEN come from withSonarQubeEnv().
                 withSonarQubeEnv('SonarQube') {
                     sh '''
-                        sonar-scanner \
+                        docker run --rm \
+                          --user "$(id -u):$(id -g)" \
+                          -e SONAR_USER_HOME=/tmp/.sonar \
+                          -v "$WORKSPACE:/usr/src" \
+                          -w /usr/src \
+                          sonarsource/sonar-scanner-cli:latest \
                           -Dsonar.projectKey=microservices-app \
                           -Dsonar.sources=services \
-                          -Dsonar.host.url=${SONAR_URL} \
-                          -Dsonar.login=${SONAR_TOKEN}
+                          -Dsonar.host.url="${SONAR_HOST_URL}" \
+                          -Dsonar.token="${SONAR_AUTH_TOKEN}"
                     '''
                 }
                 // GATE 1: fail pipeline if SonarQube quality gate fails
@@ -102,11 +108,13 @@ pipeline {
         }
 
         stage('Deploy to Dev') {
-            when { branch 'develop' }
+            // In a plain Pipeline job BRANCH_NAME is unset, so fall back to GIT_BRANCH.
+            when { expression { (env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').contains('develop') } }
             steps {
                 sh 'printf "%s" "$ANSIBLE_VAULT" > /tmp/vault_pass.txt'
                 sh '''
-                    ansible-playbook -i ansible/inventory/dev/hosts.yml ansible/site.yml \
+                    cd ansible
+                    ansible-playbook -i inventory/dev/hosts.yml site.yml \
                       --extra-vars "env=dev image_tag=${IMAGE_TAG} registry=${REGISTRY}" \
                       --vault-password-file /tmp/vault_pass.txt
                 '''
@@ -114,23 +122,25 @@ pipeline {
         }
 
         stage('Manual Approval — Production') {
-            when { branch 'main' }
+            when { expression { (env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').contains('main') } }
             steps {
                 input message: 'Approve production deployment?', ok: 'Deploy to Production'
             }
         }
 
         stage('Deploy to Staging & Production') {
-            when { branch 'main' }
+            when { expression { (env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').contains('main') } }
             steps {
                 sh 'printf "%s" "$ANSIBLE_VAULT" > /tmp/vault_pass.txt'
                 sh '''
-                    ansible-playbook -i ansible/inventory/staging/hosts.yml ansible/site.yml \
+                    cd ansible
+                    ansible-playbook -i inventory/staging/hosts.yml site.yml \
                       --extra-vars "env=staging image_tag=${IMAGE_TAG} registry=${REGISTRY}" \
                       --vault-password-file /tmp/vault_pass.txt
                 '''
                 sh '''
-                    ansible-playbook -i ansible/inventory/prod/hosts.yml ansible/site.yml \
+                    cd ansible
+                    ansible-playbook -i inventory/prod/hosts.yml site.yml \
                       --extra-vars "env=prod image_tag=${IMAGE_TAG} registry=${REGISTRY}" \
                       --vault-password-file /tmp/vault_pass.txt
                 '''
@@ -141,7 +151,7 @@ pipeline {
                         try {
                             slackSend color: 'good',
                                       message: "*SUCCESS* Microservices app deployed to Staging & Prod (tag: ${env.IMAGE_TAG})"
-                        } catch (Exception e) {
+                        } catch (Throwable e) {
                             echo "Slack notification skipped (plugin not configured): ${e.message}"
                         }
                     }
@@ -151,7 +161,7 @@ pipeline {
                         try {
                             slackSend color: 'danger',
                                       message: "*FAILURE* Pipeline failed at tag ${env.IMAGE_TAG}"
-                        } catch (Exception e) {
+                        } catch (Throwable e) {
                             echo "Slack notification skipped (plugin not configured): ${e.message}"
                         }
                     }
@@ -175,7 +185,7 @@ pipeline {
                 try {
                     slackSend color: 'danger',
                               message: "*PIPELINE FAILED* ${env.JOB_NAME} #${env.BUILD_NUMBER} — ${env.BUILD_URL}"
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     echo "Slack notification skipped (plugin not configured): ${e.message}"
                 }
             }

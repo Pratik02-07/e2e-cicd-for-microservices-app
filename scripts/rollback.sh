@@ -9,8 +9,12 @@ REGISTRY="${REGISTRY:-pratik0207}"
 
 echo "Rolling back $ENV to image tag $PREV_TAG..."
 
-ansible-playbook -i "ansible/inventory/$ENV/hosts.yml" ansible/site.yml \
+# Run from ansible/ so ansible.cfg (host_key_checking, private_key_file) is loaded.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR/../ansible"
+
+ansible-playbook -i "inventory/$ENV/hosts.yml" site.yml \
   --extra-vars "env=$ENV image_tag=$PREV_TAG registry=$REGISTRY" \
-  --vault-password-file ansible/vault_password.txt
+  --vault-password-file vault_password.txt
 
 echo "Rollback complete. Verify: curl http://<server>:80/health"

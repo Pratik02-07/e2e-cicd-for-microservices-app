@@ -11,9 +11,9 @@ pytest_cache/
 htmlcov/
 node_modules/
 
-# Secrets — never commit
+# Secrets — never commit the vault password.
+# vault.yml is AES256-encrypted, so it is safe (and required by site.yml) to commit.
 ansible/vault_password.txt
-ansible/vault.yml
 
 # Terraform — never commit state or local provider cache
 .terraform/

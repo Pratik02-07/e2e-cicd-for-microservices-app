@@ -3,7 +3,7 @@ services:
     image: {{ registry }}/frontend:{{ image_tag }}
     restart: unless-stopped
     ports:
-      - "{{ frontend_port }}:80"
+      - "{{ frontend_port }}:8080"
     environment:
       - PRODUCT_URL=http://product-service:5001
       - CART_URL=http://cart-service:5002

@@ -34,7 +34,9 @@ ENV FLASK_ENV=production
 # Security: drop to non-root user
 USER appuser
 
-EXPOSE 80
+# Port 8080 (not 80) because the container runs as non-root appuser.
+# Ports below 1024 require CAP_NET_BIND_SERVICE, which non-root users do not have.
+EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/health')" || exit 1
-ENTRYPOINT ["gunicorn", "--bind", "0.0.0.0:80", "--workers", "2", "app:app"]
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')" || exit 1
+ENTRYPOINT ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "2", "app:app"]
